@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""ccview - running Claude Code agents and past sessions in one list.
+
+Enter switches to a session's window if it is already open. Otherwise the
+session opens in a new window of your default terminal and ccview stays here.
+When a session that ccview opened is closed, ccview comes back to the front.
+
+Keys: up/down move, Enter open or switch, / search, Tab all|running|history,
+      g group by project, r refresh, q quit
+"ccview --list" prints the list and exits.
+
+Running agents come from `claude agents --json --all`. History is read (never
+written) from ~/.claude/projects, whose format is internal to Claude Code and
+may change between versions.
+"""
+import ctypes
+import curses
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = os.path.join(
+    os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
+CHUNK = 128 * 1024
+REFRESH = 4
+VIEWS = ("all", "running", "history")
+OPENING = 10  # seconds to wait for a new window before allowing another try
+_cache = {}
+
+
+def key_of(r):
+    return r["id"] or r["sid"]
+
+
+
+def user_text(d):
+    """Return the text a person typed, or None for tool results and metadata."""
+    if d.get("type") != "user" or d.get("isMeta") or d.get("isSidechain"):
+        return None
+    c = (d.get("message") or {}).get("content")
+    if isinstance(c, list):
+        c = next((b.get("text") for b in c
+                  if isinstance(b, dict) and b.get("type") == "text"), None)
+    if not isinstance(c, str):
+        return None
+    c = " ".join(c.split())
+    return c if c and not c.startswith("<") else None
+
+
+def munge(path):
+    return "".join(c if c.isascii() and c.isalnum() else "-" for c in path)
+
+
+def read_transcript(path):
+    """Summarise one transcript from its first and last chunk."""
+    st = os.stat(path)
+    hit = _cache.get(path)
+    if hit and hit[0] == (st.st_mtime, st.st_size):
+        return hit[1]
+    with open(path, "rb") as f:
+        lines = f.read(CHUNK).split(b"\n")
+        if st.st_size > CHUNK:
+            f.seek(max(CHUNK, st.st_size - CHUNK))
+            lines += f.read().split(b"\n")
+    folder = os.path.basename(os.path.dirname(path))
+    cwd = custom = ai = summary = prompt = None
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        # Shell commands can move cwd; prefer the one the project folder is named for.
+        c = d.get("cwd")
+        if c and (cwd is None or munge(c) == folder):
+            cwd = c
+        custom = d.get("customTitle") or custom
+        ai = d.get("aiTitle") or ai
+        if d.get("type") == "summary":
+            summary = d.get("summary") or summary
+        prompt = prompt or user_text(d)
+    title = custom or ai or summary or prompt
+    row = None
+    if title:
+        row = {"sid": os.path.basename(path)[:-6], "id": None, "live": False,
+               "kind": "history", "state": "past", "cwd": cwd or "",
+               "name": str(title), "ts": st.st_mtime}
+    _cache[path] = ((st.st_mtime, st.st_size), row)
+    return row
+
+
+def load_agents():
+    """Return (sessions, error)."""
+    try:
+        p = subprocess.run(["claude", "agents", "--json", "--all"],
+                           capture_output=True, text=True, timeout=20,
+                           stdin=subprocess.DEVNULL)
+        if p.returncode:
+            return [], (p.stderr.strip().splitlines() or ["claude agents failed"])[-1]
+        return json.loads(p.stdout), None
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return [], "claude agents: %s" % e
+
+
+def load():
+    past = {}
+    for path in glob.glob(os.path.join(glob.escape(ROOT), "*", "*.jsonl")):
+        try:
+            row = read_transcript(path)
+        except OSError:
+            continue
+        if row and (row["sid"] not in past or past[row["sid"]]["ts"] < row["ts"]):
+            past[row["sid"]] = row
+    agents, err = load_agents()
+    rows = []
+    for a in agents:
+        old = past.pop(a.get("sessionId"), None)
+        state, status = a.get("state"), a.get("status")
+        if status == "waiting" or state == "blocked":
+            label = "needs you"
+        elif status == "busy" or (state == "working" and status != "idle"):
+            label = "working"
+        else:
+            label = state if state in ("done", "failed", "stopped") else "idle"
+        rows.append({
+            "sid": a.get("sessionId"), "id": a.get("id"), "pid": a.get("pid"), "kind": a.get("kind"),
+            "live": bool(a.get("pid")) or state in ("working", "blocked"),
+            "state": label, "cwd": a.get("cwd") or "",
+            "name": a.get("name") or (old or {}).get("name") or "(untitled)",
+            "ts": old["ts"] if old else (a.get("startedAt") or 0) / 1000})
+    rows += past.values()
+    mark_open(rows, processes())
+    return rows, err
+
+
+def mark_open(rows, procs):
+    """Record which sessions are showing in a terminal window."""
+    terms = terminals(rows, procs)
+    windows = {}
+    if terms and not MAC:
+        with X11() as x:
+            windows = x.windows()
+    for r in rows:
+        r["term"] = terms.get(key_of(r))
+        r["open"] = bool(r["term"]) and has_window(*r["term"], procs, windows)
+
+
+def select(rows, view, query, grouped):
+    words = query.lower().split()
+    out = [r for r in rows
+           if (view == "all" or (r["live"] or r["open"]) == (view == "running"))
+           and all(w in (r["name"] + " " + r["cwd"]).lower() for w in words)]
+    rank = {"needs you": 0, "working": 1}
+    out.sort(key=lambda r: (not r["live"],
+                            rank.get(r["state"], 2) if r["live"] else 0, -r["ts"]))
+    if grouped:
+        order = {}
+        for r in out:
+            order.setdefault(r["cwd"], len(order))
+        out.sort(key=lambda r: order[r["cwd"]])
+    return out
+
+
+def age(ts):
+    s = max(0, time.time() - ts)
+    for n, u in ((86400, "d"), (3600, "h"), (60, "m")):
+        if s >= n:
+            return "%d%s" % (s // n, u)
+    return "now"
+
+
+def clean(s):
+    return "".join(c if c.isprintable() else " " for c in s)
+
+
+def fmt(r):
+    home = os.path.expanduser("~")
+    cwd = r["cwd"]
+    if cwd == home or cwd.startswith(home + os.sep):
+        cwd = "~" + cwd[len(home):]
+    if len(cwd) > 28:
+        cwd = "\u2026" + cwd[-27:]
+    mark = "\u25cf" if r["live"] else " "
+    return clean("%s %-4s  %-9s %4s  %-28s  %s" % (mark, "OPEN" if r["open"] else "", r["state"], age(r["ts"]), cwd, r["name"]))
+
+
+def activate(r):
+    """Switch to the session's window or open one. Returns (message, started)."""
+    if r["open"]:
+        return focus(*r["term"]) or "", False
+    if r["live"] and not r["id"]:
+        return "Running outside this desktop (SSH, detached tmux or a script).", False
+    if r["id"]:
+        cwd = r["cwd"] if os.path.isdir(r["cwd"]) else os.path.expanduser("~")
+        argv = ["attach", r["id"]]
+    elif not os.path.isdir(r["cwd"]):
+        return "Folder no longer exists: %s" % r["cwd"], False
+    else:
+        cwd, argv = r["cwd"], ["--resume", r["sid"]]
+    err = open_window(key_of(r), [shutil.which("claude")] + argv, cwd)
+    return err or "Opening in a new window...", not err
+
+
+# --- processes and terminals -------------------------------------------------
+
+def run_text(argv, timeout=5):
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, errors="replace")
+        return p.stdout if p.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def processes():
+    """Return {pid: (ppid, tty or None, command line)}."""
+    out = {}
+    for line in run_text(["ps", "-axww", "-o", "pid=,ppid=,tty=,args="]).splitlines():
+        f = line.split(None, 3)
+        if len(f) == 4 and f[0].isdigit():
+            tty = None if f[2] in ("?", "??", "-") else "/dev/" + f[2]
+            out[int(f[0])] = (int(f[1]), tty, f[3])
+    return out
+
+
+def ancestors(pid, procs):
+    seen = []
+    while pid in procs and pid > 1 and pid not in seen:
+        seen.append(pid)
+        pid = procs[pid][0]
+    return seen
+
+
+def launched(procs):
+    """Return {pid: session key} for windows that ccview opened."""
+    out = {}
+    for pid, (_, tty, args) in procs.items():
+        m = re.search(r"ccview --run (\S+) ", args)
+        if m and tty:
+            out[pid] = m.group(1)
+    return out
+
+
+def terminals(rows, procs):
+    """Return {session key: (pid, tty)} for sessions shown in some terminal."""
+    out = {}
+    names = {}
+    for r in rows:
+        for n in (r["id"], r["sid"]):
+            if n:
+                names[n] = key_of(r)
+        pid = r.get("pid")
+        # A background agent's own process has a private terminal, not a window.
+        if r["kind"] == "interactive" and pid in procs and procs[pid][1]:
+            out[key_of(r)] = (pid, procs[pid][1])
+    for pid, (_, tty, args) in procs.items():
+        m = tty and re.search(r"claude\S* .*?(?:attach|--resume|-r)[ =](\S+)", args)
+        if m and m.group(1) in names:
+            out.setdefault(names[m.group(1)], (pid, tty))
+    for pid, key in launched(procs).items():
+        out[names.get(key, key)] = (pid, procs[pid][1])
+    return out
+
+
+def tmux_client(tty, select=False):
+    """Map a tmux pane to the terminal showing tmux.
+
+    Returns None if tty isn't a tmux pane, () if tmux is detached, else (pid, tty).
+    """
+    if not shutil.which("tmux"):
+        return None
+    panes = run_text(["tmux", "list-panes", "-a", "-F",
+                      "#{pane_tty}\t#{pane_id}\t#{session_name}"])
+    for line in panes.splitlines():
+        ptty, pane, session = line.split("\t", 2)
+        if ptty != tty:
+            continue
+        clients = [c.split("\t", 3) for c in run_text(
+            ["tmux", "list-clients", "-F",
+             "#{client_activity}\t#{client_pid}\t#{client_tty}\t#{session_name}"]).splitlines()]
+        if not clients:
+            return ()
+        best = max(clients, key=lambda c: (c[3] == session, int(c[0] or 0)))
+        if select:
+            run_text(["tmux", "select-window", "-t", pane])
+            run_text(["tmux", "select-pane", "-t", pane])
+            run_text(["tmux", "switch-client", "-c", best[2], "-t", pane])
+        return int(best[1]), best[2]
+    return None
+
+
+# --- macOS -------------------------------------------------------------------
+
+TERMINAL_SCRIPT = """
+tell application "Terminal"
+  repeat with w in windows
+    try
+      repeat with t in tabs of w
+        if tty of t is "%s" then
+          set miniaturized of w to false
+          set selected of t to true
+          set index of w to 1
+          activate
+          return "ok"
+        end if
+      end repeat
+    end try
+  end repeat
+end tell"""
+
+ITERM_SCRIPT = """
+tell application "iTerm2"
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with s in sessions of t
+        if tty of s is "%s" then
+          select w
+          select t
+          select s
+          activate
+          return "ok"
+        end if
+      end repeat
+    end repeat
+  end repeat
+end tell"""
+
+
+def mac_app(pid, procs):
+    """Return the path (or name) of the app whose window contains pid."""
+    for p in reversed(ancestors(pid, procs)):
+        args = procs[p][2]
+        if "iTermServer" in args:
+            return "iTerm"
+        m = re.match(r"(/.*?\.app)/Contents/", args)
+        if m and os.path.basename(m.group(1)) not in ("ClaudeCode.app", "Python.app"):
+            return m.group(1)
+    return None
+
+
+def mac_focus(pid, tty, procs):
+    app = mac_app(pid, procs)
+    if not app:
+        return False
+    name = os.path.basename(app)
+    script = (TERMINAL_SCRIPT if name == "Terminal.app" else
+              ITERM_SCRIPT if name.startswith("iTerm") else None)
+    if script and run_text(["osascript", "-e", script % tty], 60).strip() == "ok":
+        return True
+    # Other terminals: bring the app forward; its own tab can't be chosen.
+    return subprocess.call(["open", "-a", app], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL) == 0
+
+
+# --- Linux, X11 --------------------------------------------------------------
+
+class ClientMessage(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
+                ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int), ("data", ctypes.c_long * 5),
+                ("pad", ctypes.c_long * 24)]
+
+
+class X11:
+    """The few window-manager requests needed, so no extra tools are required."""
+    _lock = threading.Lock()
+    _lib = None
+
+    def __enter__(self):
+        self._lock.acquire()
+        self.d = None
+        try:
+            if X11._lib is None:
+                x = ctypes.CDLL("libX11.so.6")
+                ul, vp, ci = ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int
+                x.XOpenDisplay.restype = vp
+                x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+                x.XDefaultRootWindow.restype = ul
+                x.XDefaultRootWindow.argtypes = [vp]
+                x.XInternAtom.restype = ul
+                x.XInternAtom.argtypes = [vp, ctypes.c_char_p, ci]
+                x.XGetWindowProperty.argtypes = [vp, ul, ul, ctypes.c_long, ctypes.c_long,
+                                                 ci, ul] + [vp] * 5
+                x.XSendEvent.argtypes = [vp, ul, ci, ctypes.c_long, vp]
+                x.XSync.argtypes = [vp, ci]
+                x.XFree.argtypes = [vp]
+                x.XCloseDisplay.argtypes = [vp]
+                # Windows can vanish between calls; Xlib's default is to exit.
+                X11._ignore = ctypes.CFUNCTYPE(ci, vp, vp)(lambda d, e: 0)
+                x.XSetErrorHandler(X11._ignore)
+                X11._lib = x
+            self.x = X11._lib
+            self.d = self.x.XOpenDisplay(None)
+            if self.d:
+                self.root = self.x.XDefaultRootWindow(self.d)
+        except OSError:
+            pass
+        return self
+
+    def __exit__(self, *exc):
+        if self.d:
+            self.x.XCloseDisplay(self.d)
+        self._lock.release()
+
+    def atom(self, name):
+        return self.x.XInternAtom(self.d, name.encode(), 0)
+
+    def prop(self, win, name):
+        typ, n, after = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_ulong()
+        size, ptr = ctypes.c_int(), ctypes.c_void_p()
+        bad = self.x.XGetWindowProperty(
+            self.d, win, self.atom(name), 0, 65536, 0, 0, ctypes.byref(typ),
+            ctypes.byref(size), ctypes.byref(n), ctypes.byref(after), ctypes.byref(ptr))
+        if bad or not ptr.value:
+            return b"" if "NAME" in name else []
+        try:
+            if size.value == 32:
+                return list(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_ulong))[:n.value])
+            return ctypes.string_at(ptr, n.value)
+        finally:
+            self.x.XFree(ptr)
+
+    def windows(self):
+        """Return {window: pid}."""
+        if not self.d:
+            return {}
+        return {w: (self.prop(w, "_NET_WM_PID") or [0])[0]
+                for w in self.prop(self.root, "_NET_CLIENT_LIST")}
+
+    def name(self, win):
+        return self.prop(win, "_NET_WM_NAME") or self.prop(win, "WM_NAME")
+
+    def activate(self, win):
+        ev = ClientMessage(type=33, send_event=1, window=win, format=32,
+                           message_type=self.atom("_NET_ACTIVE_WINDOW"))
+        ev.data[0] = 2  # act as a pager, so focus-stealing prevention lets it through
+        self.x.XSendEvent(self.d, self.root, 0, (1 << 20) | (1 << 19), ctypes.byref(ev))
+        self.x.XSync(self.d, 0)
+
+
+def x11_find(x, pid, tty, procs, windows):
+    """Find the X window that shows tty."""
+    for p in ancestors(pid, procs):
+        mine = [w for w, wp in windows.items() if wp == p]
+        if len(mine) < 2:
+            if mine:
+                return mine[0]
+            continue
+        # One process, many windows (GNOME Terminal and others). Some terminals
+        # record the window id; for the rest, retitle this tty and look for it.
+        try:
+            with open("/proc/%d/environ" % pid, "rb") as f:
+                m = re.search(rb"(?:^|\0)WINDOWID=(\d+)", f.read())
+            if m and int(m.group(1)) in mine:
+                return int(m.group(1))
+        except OSError:
+            pass
+        old = {w: x.name(w) for w in mine}
+        tag = b"ccview-%d-%d" % (os.getpid(), pid)
+        try:
+            with open(tty, "wb", buffering=0) as t:
+                t.write(b"\033]2;" + tag + b"\007")
+                for _ in range(20):
+                    time.sleep(0.03)
+                    for w in mine:
+                        if tag in x.name(w):
+                            t.write(b"\033]2;" + old[w] + b"\007")
+                            return w
+        except OSError:
+            pass
+        return mine[0]  # probably a tab that isn't in front
+    return None
+
+
+# --- one interface for all of them -------------------------------------------
+
+MAC = sys.platform == "darwin"
+
+
+def has_window(pid, tty, procs, windows):
+    """Is this terminal visible in a window on this desktop?"""
+    client = tmux_client(tty)
+    if client is not None:
+        if not client:
+            return False
+        pid, tty = client
+    if MAC:
+        return mac_app(pid, procs) is not None
+    up = ancestors(pid, procs)
+    if any(windows.get(w) in up for w in windows):
+        return True
+    # Wayland doesn't let programs list windows, so assume a local one is visible.
+    return bool(os.environ.get("WAYLAND_DISPLAY")) and not any(
+        "sshd" in procs[p][2] for p in up)
+
+
+def focus(pid, tty):
+    """Bring the window showing tty to the front. Returns an error message or None."""
+    procs = processes()
+    client = tmux_client(tty, select=True)
+    if client is not None:
+        if not client:
+            return "That session is in a detached tmux. Run: tmux attach"
+        pid, tty = client
+    if MAC:
+        return None if mac_focus(pid, tty, procs) else "Couldn't find that window."
+    with X11() as x:
+        win = x11_find(x, pid, tty, procs, x.windows())
+        if win:
+            x.activate(win)
+            return None
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return "It's open, but Wayland doesn't let ccview switch to its window."
+    return "Couldn't find that window."
+
+
+def terminal_argv(script):
+    """Return the command that runs script in the default terminal (Linux)."""
+    def fit(cmd):
+        name = os.path.basename(cmd[0])
+        if name in ("gnome-terminal", "ptyxis", "kgx", "gnome-console"):
+            return cmd + ["--", script]
+        if name == "xdg-terminal-exec":
+            return cmd + [script]
+        if name == "wezterm":
+            return cmd + ["start", "--", script]
+        return cmd + ["-e", script]
+    gnome = run_text(["gsettings", "get", "org.gnome.desktop.default-applications.terminal",
+                      "exec"]).strip().strip("'")
+    for c in (os.environ.get("TERMINAL"), "xdg-terminal-exec", gnome, "x-terminal-emulator",
+              "gnome-terminal", "ptyxis", "kgx", "konsole", "xfce4-terminal", "kitty",
+              "alacritty", "ghostty", "wezterm", "foot", "xterm"):
+        cmd = shlex.split(c or "")
+        if cmd and shutil.which(cmd[0]):
+            return fit(cmd)
+    return None
+
+
+def open_window(key, argv, cwd):
+    """Run argv in a new default-terminal window. Returns an error message or None."""
+    if not MAC and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return "No graphical desktop here, so a new terminal window can't be opened."
+    fd, script = tempfile.mkstemp(prefix="ccview-", suffix=".command")
+    lines = ["#!/bin/sh", 'rm -f -- "$0"']
+    for name in ("PATH", "CLAUDE_CONFIG_DIR"):
+        if os.environ.get(name):
+            lines.append("export %s=%s" % (name, shlex.quote(os.environ[name])))
+    lines.append("exec " + " ".join(shlex.quote(a) for a in [
+        sys.executable, os.path.abspath(__file__), "--run", key, cwd] + argv))
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(script, 0o700)
+    # On macOS, .command files open in whichever terminal is set as the default.
+    cmd = ["open", script] if MAC else terminal_argv(script)
+    if not cmd:
+        os.unlink(script)
+        return "No terminal found. Set $TERMINAL to the one you use."
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        os.unlink(script)
+        return str(e)
+    return None
+
+
+def run_session(cwd, argv):
+    """Runs inside the new window: start Claude Code and stay until it exits."""
+    try:
+        os.chdir(cwd)
+    except OSError:
+        pass
+
+    def foreground():
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        os.setpgid(0, 0)
+        os.tcsetpgrp(0, os.getpid())
+        signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+    start = time.time()
+    p = subprocess.Popen(argv, preexec_fn=foreground)
+    while True:
+        _, status = os.waitpid(p.pid, os.WUNTRACED)
+        if not os.WIFSTOPPED(status):
+            break
+        # Ctrl+Z: there is no shell here to come back to, so carry on.
+        os.killpg(p.pid, signal.SIGCONT)
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    os.tcsetpgrp(0, os.getpgrp())
+    if status and time.time() - start < 5:
+        try:
+            input("\nClaude Code stopped with an error. Press Enter to close.")
+        except (EOFError, KeyboardInterrupt):
+            pass
+
+
+class App:
+    def __init__(self):
+        self.rows, self.err, self.loaded = [], None, False
+        self.view, self.query, self.grouped = 0, "", False
+        self.typing, self.key, self.pos, self.msg = False, None, 0, ""
+        self.wake = threading.Event()
+        self.opening = {}  # session key -> when its window was requested
+        self.here = (os.getpid(), os.ttyname(0))
+
+    def watch(self):
+        """Come back to the front when a window that ccview opened goes away."""
+        known = {}
+        while True:
+            procs = processes()
+            if procs:  # an empty list means ps failed, not that everything closed
+                now = launched(procs)
+                for key in now.values():
+                    self.opening.pop(key, None)
+                if set(known) - set(now):
+                    focus(*self.here)
+                if now != known:
+                    self.wake.set()
+                known = now
+            time.sleep(0.5)
+
+    def poll(self):
+        while True:
+            self.wake.clear()
+            try:
+                self.rows, self.err = load()
+            except Exception as e:  # keep the view alive; show the problem
+                self.err = "refresh failed: %s" % e
+            self.loaded = True
+            self.wake.wait(REFRESH)
+
+    def run(self, scr):
+        curses.curs_set(0)
+        curses.use_default_colors()
+        for i, c in enumerate((curses.COLOR_YELLOW, curses.COLOR_GREEN, curses.COLOR_RED), 1):
+            curses.init_pair(i, c, -1)
+        colors = {"needs you": 1, "working": 2, "failed": 3}
+        scr.timeout(400)
+        scr.keypad(True)
+        while True:
+            rows = select(self.rows, VIEWS[self.view], self.query, self.grouped)
+            keys = [key_of(r) for r in rows]
+            # Follow the selected session when a refresh reorders the list.
+            if self.key in keys:
+                self.pos = keys.index(self.key)
+            self.pos = max(0, min(self.pos, len(rows) - 1))
+            self.key = keys[self.pos] if keys else None
+
+            h, w = scr.getmaxyx()
+            body = max(1, h - 3)
+            top = max(0, min(self.pos - body // 2, len(rows) - body))
+            scr.erase()
+
+            def put(y, text, attr=0):
+                try:
+                    scr.addnstr(y, 0, text, max(0, w - 1), attr)
+                except curses.error:
+                    pass
+            live = sum(r["live"] for r in self.rows)
+            put(0, "ccview  [%s]  %d open, %d running, %d past%s" % (
+                VIEWS[self.view], sum(r["open"] for r in self.rows), live, len(self.rows) - live,
+                "  search: " + self.query + ("_" if self.typing else "")
+                if self.query or self.typing else ""), curses.A_BOLD)
+            for y, r in enumerate(rows[top:top + body]):
+                attr = curses.color_pair(colors.get(r["state"], 0))
+                if r["open"]:
+                    attr |= curses.A_BOLD
+                elif not r["live"]:
+                    attr |= curses.A_DIM
+                if top + y == self.pos:
+                    attr = curses.A_REVERSE
+                put(y + 1, fmt(r), attr)
+            if not rows:
+                put(1, "Nothing matches." if self.loaded else "Loading...")
+            put(h - 2, self.msg or self.err or "")
+            put(h - 1, "Enter open/switch  / search  Tab view  g group  r refresh  q quit", curses.A_DIM)
+            scr.refresh()
+
+            try:
+                k = scr.get_wch()
+            except curses.error:
+                continue
+            self.msg = ""
+            step = {curses.KEY_UP: -1, curses.KEY_DOWN: 1,
+                    curses.KEY_PPAGE: -body, curses.KEY_NPAGE: body}.get(k)
+            if step:
+                self.pos = max(0, min(self.pos + step, len(rows) - 1))
+                self.key = keys[self.pos] if keys else None
+            elif k in ("\n", "\r", curses.KEY_ENTER):
+                self.typing = False
+                if rows:
+                    self.open(rows[self.pos])
+            elif k == "\t":
+                self.view = (self.view + 1) % len(VIEWS)
+            elif k == "\x1b":
+                self.typing, self.query = False, ""
+            elif self.typing:
+                if k in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                    self.query = self.query[:-1]
+                elif isinstance(k, str) and k.isprintable():
+                    self.query += k
+            elif k == "/":
+                self.typing = True
+            elif k == "g":
+                self.grouped = not self.grouped
+            elif k == "r":
+                self.wake.set()
+            elif k == "q":
+                return
+
+    def open(self, r):
+        key = key_of(r)
+        if time.time() - self.opening.get(key, 0) < OPENING:
+            self.msg = "Still opening..."
+            return
+        mark_open([r], processes())  # the list can be a few seconds old
+        self.msg, started = activate(r)
+        if started:
+            self.opening[key] = time.time()
+        self.wake.set()
+
+
+def main():
+    if len(sys.argv) > 4 and sys.argv[1] == "--run":
+        run_session(sys.argv[3], sys.argv[4:])
+        return
+    if len(sys.argv) > 1 and sys.argv[1] != "--list":
+        print(__doc__.strip())
+        return
+    if not shutil.which("claude"):
+        sys.exit("ccview: `claude` is not on your PATH")
+    if len(sys.argv) > 1:
+        rows, err = load()
+        for r in select(rows, "all", "", False):
+            print(fmt(r))
+        if err:
+            sys.exit("ccview: " + err)
+        return
+    os.environ.setdefault("ESCDELAY", "25")
+    app = App()
+    for loop in (app.poll, app.watch):
+        threading.Thread(target=loop, daemon=True).start()
+    try:
+        curses.wrapper(app.run)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
