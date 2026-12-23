@@ -657,6 +657,7 @@ class App:
         self.expanded = set()  # folders (cwd) unfolded in the tree
         self.fresh = {}  # cwd -> session id that this folder's "+ ..." last started
         self.typing, self.key, self.pos, self.msg = False, None, 0, ""
+        self.top = 0  # first list row in view
         self.wake = threading.Event()
         self.opening = {}  # session key -> when its window was requested
         self.here = (os.getpid(), os.ttyname(0))
@@ -708,6 +709,13 @@ class App:
             past, bar = curses.A_DIM, curses.A_REVERSE
         scr.timeout(400)
         scr.keypad(True)
+        # Mouse: ncurses asks the terminal for clicks and wheel only; mode 1003 adds motion
+        # reports (hover selects). main() turns 1003 off after curses ends.
+        curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
+        curses.mouseinterval(0)  # report the press at once instead of waiting to synthesize a click
+        sys.stdout.write("\033[?1003h")
+        sys.stdout.flush()
+        wheel_down = getattr(curses, "BUTTON5_PRESSED", 0)  # absent with old ncurses mouse ABI
         while True:
             rows = select(self.rows, VIEWS[self.view], self.query)
             if self.grouped:
@@ -723,7 +731,9 @@ class App:
 
             h, w = scr.getmaxyx()
             body = max(1, h - 3)
-            top = max(0, min(self.pos - body // 2, len(rows) - body))
+            # The view moves only as far as needed to show the selection; the wheel moves it itself.
+            self.top = max(0, min(self.top, self.pos, len(rows) - body))
+            self.top = top = max(self.top, self.pos - body + 1)
             scr.erase()
 
             def put(y, text, attr=0, x=0):
@@ -765,7 +775,7 @@ class App:
             if not rows:
                 put(1, "Nothing matches." if self.loaded else "Loading...")
             put(h - 2, self.msg or self.err or "")
-            put(h - 1, "Enter open/switch  \u2190\u2192 fold  / search  Tab view  g tree  r refresh  q quit".ljust(w), bar)
+            put(h - 1, "Enter/Space/click open  \u2190\u2192 fold  / search  Tab view  g tree  r refresh  q quit".ljust(w), bar)
             scr.refresh()
 
             try:
@@ -788,7 +798,29 @@ class App:
                 else:  # collapse the folder this item belongs to and land on it
                     self.expanded.discard(r["cwd"])
                     self.key = "dir:" + r["cwd"]
-            elif k in ("\n", "\r", curses.KEY_ENTER):
+            elif k == curses.KEY_MOUSE:
+                try:
+                    _, _, my, _, b = curses.getmouse()
+                except curses.error:
+                    continue
+                wheel = -3 if b & curses.BUTTON4_PRESSED else 3 if b & wheel_down else 0
+                i = top + my - 1  # list row under the mouse
+                if wheel and rows:
+                    # View and selection move together, so the selection keeps its screen line
+                    # until the view stops at the top or bottom; then it moves on alone.
+                    self.top = max(0, min(self.top + wheel, len(rows) - body))
+                    self.pos = max(0, min(self.pos + wheel, len(rows) - 1))
+                    if rows[self.pos].get("type") == "gap":  # never first/last: step past it
+                        self.pos += 1 if wheel > 0 else -1
+                    self.key = keys[self.pos]
+                elif 0 < my <= body and i < len(rows) and rows[i].get("type") != "gap":
+                    # Motion or click: only mouse events select, so a still pointer never
+                    # overrides keyboard moves.
+                    self.pos, self.key = i, keys[i]
+                    if b & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+                        self.typing = False
+                        self.open(rows[i])
+            elif k in ("\n", "\r", curses.KEY_ENTER) or k == " " and not self.typing:
                 self.typing = False
                 if rows:
                     self.open(rows[self.pos])
@@ -884,6 +916,9 @@ def main():
         curses.wrapper(app.run)
     except KeyboardInterrupt:
         pass
+    finally:
+        sys.stdout.write("\033[?1003l")  # motion reports (see App.run) outlive curses otherwise
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":
