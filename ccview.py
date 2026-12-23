@@ -151,13 +151,10 @@ def load():
 def mark_open(rows, procs):
     """Record which sessions are showing in a terminal window."""
     terms = terminals(rows, procs)
-    windows = {}
-    if terms and not MAC:
-        with X11() as x:
-            windows = x.windows()
-    for r in rows:
-        r["term"] = terms.get(key_of(r))
-        r["open"] = bool(r["term"]) and has_window(*r["term"], procs, windows)
+    with desktop() as desk:
+        for r in rows:
+            r["term"] = terms.get(key_of(r))
+            r["open"] = bool(r["term"]) and has_window(*r["term"], procs, desk)
 
 
 def select(rows, view, query):
@@ -425,7 +422,7 @@ class X11:
 
     def __enter__(self):
         self._lock.acquire()
-        self.d = None
+        self.d, self.all = None, None
         try:
             if X11._lib is None:
                 x = ctypes.CDLL("libX11.so.6")
@@ -477,12 +474,17 @@ class X11:
         finally:
             self.x.XFree(ptr)
 
-    def windows(self):
-        """Return {window: pid}."""
-        if not self.d:
-            return {}
-        return {w: (self.prop(w, "_NET_WM_PID") or [0])[0]
-                for w in self.prop(self.root, "_NET_CLIENT_LIST")}
+    @property
+    def whole(self):
+        """True if windows() can see every window (XWayland only sees X clients)."""
+        return bool(self.d) and not WAYLAND
+
+    def windows(self, pid, procs):
+        """Return {window: pid}. Arguments are unused: X11 lists every window at once."""
+        if self.all is None:
+            self.all = {w: (self.prop(w, "_NET_WM_PID") or [0])[0]
+                        for w in self.prop(self.root, "_NET_CLIENT_LIST")} if self.d else {}
+        return self.all
 
     def name(self, win):
         return self.prop(win, "_NET_WM_NAME") or self.prop(win, "WM_NAME")
@@ -495,8 +497,9 @@ class X11:
         self.x.XSync(self.d, 0)
 
 
-def x11_find(x, pid, tty, procs, windows):
-    """Find the X window that shows tty."""
+def find_window(x, pid, tty, procs):
+    """Find the window (X11 or KWin) that shows tty."""
+    windows = x.windows(pid, procs)
     for p in ancestors(pid, procs):
         mine = [w for w, wp in windows.items() if wp == p]
         if len(mine) < 2:
@@ -529,12 +532,80 @@ def x11_find(x, pid, tty, procs, windows):
     return None
 
 
+# --- Linux, KDE on Wayland ----------------------------------------------------
+
+class KWin:
+    """KWin's window switcher over D-Bus (the one KRunner uses), with X11's interface.
+
+    Wayland hides native windows from X11 clients and has no protocol for an
+    outside program to raise a window. KWin's WindowsRunner both finds windows
+    by text and activates them itself, past focus-stealing prevention.
+    """
+    def __enter__(self):
+        self.d = bool(shutil.which("gdbus"))
+        self.whole = False  # becomes True once KWin answers
+        self.found, self.info = {}, {}  # per-handle caches: query -> ids, id -> info
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def call(self, path, method, *args):
+        out = run_text(["gdbus", "call", "--session", "--dest", "org.kde.KWin",
+                        "--object-path", path, "--method", method] + list(args)) if self.d else ""
+        self.whole = self.whole or bool(out)
+        return out
+
+    def get(self, win):
+        """getWindowInfo text (GVariant) of a match id like 0_{uuid}."""
+        if win not in self.info:
+            self.info[win] = self.call("/KWin", "org.kde.KWin.getWindowInfo", win.split("_", 1)[1])
+        return self.info[win]
+
+    def windows(self, pid, procs):
+        """Return {match id: pid} for the windows of pid's terminal emulator.
+
+        KWin can only search by text, and its "list all" keyword is localized.
+        The program names of pid's tty-less ancestors (the terminal emulator)
+        match the windows' resource names instead.
+        """
+        for p in ancestors(pid, procs):
+            name = os.path.basename(procs[p][2].split()[0])
+            if procs[p][1] or name in self.found:
+                continue
+            self.found[name] = re.findall(r"'(\d+_\{[0-9a-f-]+\})'", self.call(
+                "/WindowsRunner", "org.kde.krunner1.Match", name))
+        out = {}
+        for wins in self.found.values():
+            for w in wins:
+                m = re.search(r"'pid': <(\d+)>", self.get(w))
+                if m:
+                    out[w] = int(m.group(1))
+        return out
+
+    def name(self, win):
+        # Uncached: the retitle probe in find_window polls it for changes.
+        self.info.pop(win, None)
+        m = re.search(r"""'caption': <(['"])((?:\\.|(?!\1).)*)\1>""", self.get(win))
+        return re.sub(r"\\(.)", r"\1", m.group(2)).encode() if m else b""
+
+    def activate(self, win):
+        self.call("/WindowsRunner", "org.kde.krunner1.Run", win, "")
+
+
 # --- one interface for all of them -------------------------------------------
 
 MAC = sys.platform == "darwin"
+WAYLAND = bool(os.environ.get("WAYLAND_DISPLAY"))
 
 
-def has_window(pid, tty, procs, windows):
+def desktop():
+    """Return the window backend (context manager) for this Linux desktop."""
+    kde = "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
+    return KWin() if WAYLAND and kde else X11()
+
+
+def has_window(pid, tty, procs, desk):
     """Is this terminal visible in a window on this desktop?"""
     client = tmux_client(tty)
     if client is not None:
@@ -544,11 +615,10 @@ def has_window(pid, tty, procs, windows):
     if MAC:
         return mac_app(pid, procs) is not None
     up = ancestors(pid, procs)
-    if any(windows.get(w) in up for w in windows):
+    if any(wp in up for wp in desk.windows(pid, procs).values()):
         return True
     # Wayland doesn't let programs list windows, so assume a local one is visible.
-    return bool(os.environ.get("WAYLAND_DISPLAY")) and not any(
-        "sshd" in procs[p][2] for p in up)
+    return WAYLAND and not desk.whole and not any("sshd" in procs[p][2] for p in up)
 
 
 def focus(pid, tty):
@@ -561,13 +631,19 @@ def focus(pid, tty):
         pid, tty = client
     if MAC:
         return None if mac_focus(pid, tty, procs) else "Couldn't find that window."
-    with X11() as x:
-        win = x11_find(x, pid, tty, procs, x.windows())
+    with desktop() as desk:
+        win = find_window(desk, pid, tty, procs)
         if win:
-            x.activate(win)
+            desk.activate(win)
             return None
-    if os.environ.get("WAYLAND_DISPLAY"):
-        return "It's open, but Wayland doesn't let ccview switch to its window."
+    if WAYLAND:
+        # BEL makes most terminals flag their window as demanding attention.
+        try:
+            with open(tty, "wb", buffering=0) as t:
+                t.write(b"\a")
+        except OSError:
+            pass
+        return "It's open, but this desktop doesn't let ccview switch to it; its window is flagged."
     return "Couldn't find that window."
 
 
@@ -595,7 +671,7 @@ def terminal_argv(script):
 
 def open_window(key, argv, cwd):
     """Run argv in a new default-terminal window. Returns an error message or None."""
-    if not MAC and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+    if not MAC and not (os.environ.get("DISPLAY") or WAYLAND):
         return "No graphical desktop here, so a new terminal window can't be opened."
     fd, script = tempfile.mkstemp(prefix="ccview-", suffix=".command")
     lines = ["#!/bin/sh", 'rm -f -- "$0"']
