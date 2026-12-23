@@ -173,13 +173,19 @@ def select(rows, view, query):
 
 def tree(rows, expanded, query):
     """Fold sorted rows into folder items, each followed by "+ ..." and its
-    sessions when expanded. A search shows every matching folder expanded."""
+    sessions when expanded. A search shows every matching folder expanded.
+    A blank "gap" item separates an expanded folder from a collapsed one below it."""
     groups = {}  # insertion order: a folder sits where its most urgent session was
     for r in rows:
         groups.setdefault(r["cwd"], []).append(r)
-    out = []
+    out, prev = [], False  # prev: the previous folder was expanded
     for cwd, kids in groups.items():
         unfold = bool(query) or cwd in expanded
+        # Never first or last (a folder follows it): the cursor skips it with one extra step.
+        if prev and not unfold:
+            out.append({"type": "gap", "cwd": cwd, "live": False, "open": False,
+                        "state": "", "ts": None, "name": ""})
+        prev = unfold
         # Aggregates use row field names, so cells() and colouring treat it as a row.
         # Expanded, the sessions below show them; only the count goes next to the path.
         if unfold:
@@ -711,6 +717,8 @@ class App:
             if self.key in keys:
                 self.pos = keys.index(self.key)
             self.pos = max(0, min(self.pos, len(rows) - 1))
+            if rows and rows[self.pos].get("type") == "gap":  # e.g. the selected row vanished
+                self.pos += 1
             self.key = keys[self.pos] if keys else None
 
             h, w = scr.getmaxyx()
@@ -769,6 +777,8 @@ class App:
                     curses.KEY_PPAGE: -body, curses.KEY_NPAGE: body}.get(k)
             if step:
                 self.pos = max(0, min(self.pos + step, len(rows) - 1))
+                if rows and rows[self.pos].get("type") == "gap":
+                    self.pos += 1 if step > 0 else -1
                 self.key = keys[self.pos] if keys else None
             elif k in (curses.KEY_RIGHT, curses.KEY_LEFT) and self.grouped and rows:
                 r = rows[self.pos]
