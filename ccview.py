@@ -180,7 +180,7 @@ def tree(rows, expanded, query):
     out = []
     for cwd, kids in groups.items():
         unfold = bool(query) or cwd in expanded
-        # Aggregates use row field names, so fmt() and colouring treat it as a row.
+        # Aggregates use row field names, so cells() and colouring treat it as a row.
         # Expanded, the sessions below show them; only the count goes next to the path.
         if unfold:
             out.append({"type": "dir", "cwd": cwd, "live": False, "open": False,
@@ -209,22 +209,28 @@ def clean(s):
     return "".join(c if c.isprintable() else " " for c in s)
 
 
-def fmt(r, tree=False):
-    """One list line. In a tree, sessions and "+ ..." leave the folder column blank."""
-    t = r.get("type")
+def cells(r, tree):
+    """A row's column texts; table() pads them. In a tree, sessions and "+ ..." leave the folder blank."""
     home = os.path.expanduser("~")
-    cwd = r["cwd"] if t == "dir" or not tree else ""
+    cwd = r["cwd"] if r.get("type") == "dir" or not tree else ""
     if cwd == home or cwd.startswith(home + os.sep):
         cwd = "~" + cwd[len(home):]
     tail = " (%d)" % r["count"] if "count" in r else ""
     room = 28 - len(tail)  # the count is never cut; the path loses its head
     if len(cwd) > room:
         cwd = "\u2026" + cwd[1 - room:]
-    cwd += tail
-    mark = "\u25cf" if r["live"] else " "
-    when = "" if r["ts"] is None else age(r["ts"])
-    return clean("%-28s  %s %-4s  %-9s %4s  %s" % (
-        cwd, mark, "OPEN" if r["open"] else "", r["state"], when, r["name"]))
+    # Square: has a window. Filled: the agent runs. (Open without live: a window still starting.)
+    mark = ("\u25a0" if r["live"] else "\u25a1") if r["open"] else "\u25cf" if r["live"] else " "
+    return (cwd + tail, mark, r["state"], "" if r["ts"] is None else age(r["ts"]), r["name"])
+
+
+def table(rows, tree=False):
+    """List lines, each column as wide as its longest cell in `rows` (all rows, not only the
+    visible ones, so columns stay put while scrolling)."""
+    cs = [cells(r, tree) for r in rows]
+    w = [max((len(c[i]) for c in cs), default=0) for i in (0, 2, 3)]
+    return [clean("%-*s  %s %-*s %*s  %s" % (w[0], c[0], c[1], w[1], c[2], w[2], c[3], c[4]))
+            for c in cs]
 
 
 def activate(r):
@@ -708,6 +714,7 @@ class App:
                 VIEWS[self.view], sum(r["open"] for r in self.rows), live, len(self.rows) - live,
                 "  search: " + self.query + ("_" if self.typing else "")
                 if self.query or self.typing else ""), curses.A_BOLD)
+            lines = table(rows, self.grouped)
             for y, r in enumerate(rows[top:top + body]):
                 attr = curses.color_pair(colors.get(r["state"], 0))
                 if r["open"]:
@@ -716,7 +723,7 @@ class App:
                     attr |= curses.A_DIM
                 if top + y == self.pos:
                     attr = curses.A_REVERSE
-                put(y + 1, fmt(r, self.grouped), attr)
+                put(y + 1, lines[top + y], attr)
             if not rows:
                 put(1, "Nothing matches." if self.loaded else "Loading...")
             put(h - 2, self.msg or self.err or "")
@@ -796,7 +803,7 @@ class App:
             self.msg = "Folder no longer exists: %s" % cwd
             return
         # A chosen session id doubles as the --run key, so the window maps to the
-        # transcript row once it appears (OPEN mark, refocus on close).
+        # transcript row once it appears (open mark, refocus on close).
         sid = str(uuid.uuid4())
         err = open_window(sid, [shutil.which("claude"), "--session-id", sid], cwd)
         self.msg = err or "Opening in a new window..."
@@ -816,8 +823,8 @@ def main():
         sys.exit("ccview: `claude` is not on your PATH")
     if len(sys.argv) > 1:
         rows, err = load()
-        for r in select(rows, "all", ""):
-            print(fmt(r))
+        for line in table(select(rows, "all", "")):
+            print(line)
         if err:
             sys.exit("ccview: " + err)
         return
