@@ -5,8 +5,10 @@ Enter switches to a session's window if it is already open. Otherwise the
 session opens in a new window of your default terminal and ccview stays here.
 When a session that ccview opened is closed, ccview comes back to the front.
 
-Keys: up/down move, Enter open or switch, / search, Tab all|running|history,
-      g group by project, r refresh, q quit
+Keys: up/down move, Enter open or switch (on a folder: expand or collapse),
+      right/left expand/collapse folder, / search, Tab all|running|history,
+      g tree or flat list, r refresh, q quit
+"+ ..." inside an expanded folder starts a new session there (one per folder).
 "ccview --list" prints the list and exits.
 
 Running agents come from `claude agents --json --all`. History is read (never
@@ -27,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 ROOT = os.path.join(
     os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
@@ -38,7 +41,9 @@ _cache = {}
 
 
 def key_of(r):
-    return r["id"] or r["sid"]
+    """Row identity: agent id, else session id. Tree items: "<type>:<cwd>"."""
+    t = r.get("type")
+    return "%s:%s" % (t, r["cwd"]) if t else (r["id"] or r["sid"])
 
 
 
@@ -155,7 +160,7 @@ def mark_open(rows, procs):
         r["open"] = bool(r["term"]) and has_window(*r["term"], procs, windows)
 
 
-def select(rows, view, query, grouped):
+def select(rows, view, query):
     words = query.lower().split()
     out = [r for r in rows
            if (view == "all" or (r["live"] or r["open"]) == (view == "running"))
@@ -163,11 +168,32 @@ def select(rows, view, query, grouped):
     rank = {"needs you": 0, "working": 1}
     out.sort(key=lambda r: (not r["live"],
                             rank.get(r["state"], 2) if r["live"] else 0, -r["ts"]))
-    if grouped:
-        order = {}
-        for r in out:
-            order.setdefault(r["cwd"], len(order))
-        out.sort(key=lambda r: order[r["cwd"]])
+    return out
+
+
+def tree(rows, expanded, query):
+    """Fold sorted rows into folder items, each followed by "+ ..." and its
+    sessions when expanded. A search shows every matching folder expanded."""
+    groups = {}  # insertion order: a folder sits where its most urgent session was
+    for r in rows:
+        groups.setdefault(r["cwd"], []).append(r)
+    out = []
+    for cwd, kids in groups.items():
+        unfold = bool(query) or cwd in expanded
+        # Aggregates use row field names, so fmt() and colouring treat it as a row.
+        # Expanded, the sessions below show them; only the count goes next to the path.
+        if unfold:
+            out.append({"type": "dir", "cwd": cwd, "live": False, "open": False,
+                        "state": "", "ts": None, "name": "", "count": len(kids)})
+        else:
+            out.append({"type": "dir", "cwd": cwd,
+                        "live": any(k["live"] for k in kids), "open": any(k["open"] for k in kids),
+                        "state": kids[0]["state"], "ts": max(k["ts"] for k in kids),
+                        "name": max(kids, key=lambda k: k["ts"])["name"]})
+        if unfold:
+            out.append({"type": "new", "cwd": cwd, "live": False, "open": False,
+                        "state": "", "ts": None, "name": "+ ..."})
+            out += kids
     return out
 
 
@@ -183,15 +209,22 @@ def clean(s):
     return "".join(c if c.isprintable() else " " for c in s)
 
 
-def fmt(r):
+def fmt(r, tree=False):
+    """One list line. In a tree, sessions and "+ ..." leave the folder column blank."""
+    t = r.get("type")
     home = os.path.expanduser("~")
-    cwd = r["cwd"]
+    cwd = r["cwd"] if t == "dir" or not tree else ""
     if cwd == home or cwd.startswith(home + os.sep):
         cwd = "~" + cwd[len(home):]
-    if len(cwd) > 28:
-        cwd = "\u2026" + cwd[-27:]
+    tail = " (%d)" % r["count"] if "count" in r else ""
+    room = 28 - len(tail)  # the count is never cut; the path loses its head
+    if len(cwd) > room:
+        cwd = "\u2026" + cwd[1 - room:]
+    cwd += tail
     mark = "\u25cf" if r["live"] else " "
-    return clean("%s %-4s  %-9s %4s  %-28s  %s" % (mark, "OPEN" if r["open"] else "", r["state"], age(r["ts"]), cwd, r["name"]))
+    when = "" if r["ts"] is None else age(r["ts"])
+    return clean("%-28s  %s %-4s  %-9s %4s  %s" % (
+        cwd, mark, "OPEN" if r["open"] else "", r["state"], when, r["name"]))
 
 
 def activate(r):
@@ -245,7 +278,7 @@ def launched(procs):
     """Return {pid: session key} for windows that ccview opened."""
     out = {}
     for pid, (_, tty, args) in procs.items():
-        m = re.search(r"ccview --run (\S+) ", args)
+        m = re.search(re.escape(os.path.basename(__file__)) + r" --run (\S+) ", args)
         if m and tty:
             out[pid] = m.group(1)
     return out
@@ -264,7 +297,7 @@ def terminals(rows, procs):
         if r["kind"] == "interactive" and pid in procs and procs[pid][1]:
             out[key_of(r)] = (pid, procs[pid][1])
     for pid, (_, tty, args) in procs.items():
-        m = tty and re.search(r"claude\S* .*?(?:attach|--resume|-r)[ =](\S+)", args)
+        m = tty and re.search(r"claude\S* .*?(?:attach|--resume|-r|--session-id)[ =](\S+)", args)
         if m and m.group(1) in names:
             out.setdefault(names[m.group(1)], (pid, tty))
     for pid, key in launched(procs).items():
@@ -607,7 +640,9 @@ def run_session(cwd, argv):
 class App:
     def __init__(self):
         self.rows, self.err, self.loaded = [], None, False
-        self.view, self.query, self.grouped = 0, "", False
+        self.view, self.query, self.grouped = 0, "", True
+        self.expanded = set()  # folders (cwd) unfolded in the tree
+        self.fresh = {}  # cwd -> session id that this folder's "+ ..." last started
         self.typing, self.key, self.pos, self.msg = False, None, 0, ""
         self.wake = threading.Event()
         self.opening = {}  # session key -> when its window was requested
@@ -648,7 +683,9 @@ class App:
         scr.timeout(400)
         scr.keypad(True)
         while True:
-            rows = select(self.rows, VIEWS[self.view], self.query, self.grouped)
+            rows = select(self.rows, VIEWS[self.view], self.query)
+            if self.grouped:
+                rows = tree(rows, self.expanded, self.query)
             keys = [key_of(r) for r in rows]
             # Follow the selected session when a refresh reorders the list.
             if self.key in keys:
@@ -675,15 +712,15 @@ class App:
                 attr = curses.color_pair(colors.get(r["state"], 0))
                 if r["open"]:
                     attr |= curses.A_BOLD
-                elif not r["live"]:
+                elif not r["live"] and r["ts"] is not None:  # no ts: "+ ..." or expanded folder
                     attr |= curses.A_DIM
                 if top + y == self.pos:
                     attr = curses.A_REVERSE
-                put(y + 1, fmt(r), attr)
+                put(y + 1, fmt(r, self.grouped), attr)
             if not rows:
                 put(1, "Nothing matches." if self.loaded else "Loading...")
             put(h - 2, self.msg or self.err or "")
-            put(h - 1, "Enter open/switch  / search  Tab view  g group  r refresh  q quit", curses.A_DIM)
+            put(h - 1, "Enter open/switch  \u2190\u2192 fold  / search  Tab view  g tree  r refresh  q quit", curses.A_DIM)
             scr.refresh()
 
             try:
@@ -696,6 +733,14 @@ class App:
             if step:
                 self.pos = max(0, min(self.pos + step, len(rows) - 1))
                 self.key = keys[self.pos] if keys else None
+            elif k in (curses.KEY_RIGHT, curses.KEY_LEFT) and self.grouped and rows:
+                r = rows[self.pos]
+                if k == curses.KEY_RIGHT:
+                    if r.get("type") == "dir":
+                        self.expanded.add(r["cwd"])
+                else:  # collapse the folder this item belongs to and land on it
+                    self.expanded.discard(r["cwd"])
+                    self.key = "dir:" + r["cwd"]
             elif k in ("\n", "\r", curses.KEY_ENTER):
                 self.typing = False
                 if rows:
@@ -719,6 +764,13 @@ class App:
                 return
 
     def open(self, r):
+        t = r.get("type")
+        if t == "dir":
+            self.expanded ^= {r["cwd"]}
+            return
+        if t == "new":
+            self.new(r["cwd"])
+            return
         key = key_of(r)
         if time.time() - self.opening.get(key, 0) < OPENING:
             self.msg = "Still opening..."
@@ -727,6 +779,29 @@ class App:
         self.msg, started = activate(r)
         if started:
             self.opening[key] = time.time()
+        self.wake.set()
+
+    def new(self, cwd):
+        """Start a session in cwd, or switch to the one this folder's "+ ..." already started."""
+        sid = self.fresh.get(cwd)
+        if sid and time.time() - self.opening.get(sid, 0) < OPENING:
+            self.msg = "Still opening..."
+            return
+        procs = processes()
+        pid = next((p for p, k in launched(procs).items() if k == sid), None) if sid else None
+        if pid:
+            self.msg = focus(pid, procs[pid][1]) or ""
+            return
+        if not os.path.isdir(cwd):
+            self.msg = "Folder no longer exists: %s" % cwd
+            return
+        # A chosen session id doubles as the --run key, so the window maps to the
+        # transcript row once it appears (OPEN mark, refocus on close).
+        sid = str(uuid.uuid4())
+        err = open_window(sid, [shutil.which("claude"), "--session-id", sid], cwd)
+        self.msg = err or "Opening in a new window..."
+        if not err:
+            self.fresh[cwd], self.opening[sid] = sid, time.time()
         self.wake.set()
 
 
@@ -741,7 +816,7 @@ def main():
         sys.exit("ccview: `claude` is not on your PATH")
     if len(sys.argv) > 1:
         rows, err = load()
-        for r in select(rows, "all", "", False):
+        for r in select(rows, "all", ""):
             print(fmt(r))
         if err:
             sys.exit("ccview: " + err)
