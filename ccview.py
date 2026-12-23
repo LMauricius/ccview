@@ -225,12 +225,13 @@ def cells(r, tree):
 
 
 def table(rows, tree=False):
-    """List lines, each column as wide as its longest cell in `rows` (all rows, not only the
-    visible ones, so columns stay put while scrolling)."""
+    """List lines as padded column pieces (path, mark, state, age, title; separators included),
+    so the UI can colour each column. Each column is as wide as its longest cell in `rows` (all
+    rows, not only the visible ones, so columns stay put while scrolling)."""
     cs = [cells(r, tree) for r in rows]
     w = [max((len(c[i]) for c in cs), default=0) for i in (0, 2, 3)]
-    return [clean("%-*s  %s %-*s %*s  %s" % (w[0], c[0], c[1], w[1], c[2], w[2], c[3], c[4]))
-            for c in cs]
+    return [[clean(p) for p in ("%-*s  " % (w[0], c[0]), c[1] + " ", "%-*s " % (w[1], c[2]),
+                                "%*s  " % (w[2], c[3]), c[4])] for c in cs]
 
 
 def activate(r):
@@ -683,9 +684,22 @@ class App:
     def run(self, scr):
         curses.curs_set(0)
         curses.use_default_colors()
-        for i, c in enumerate((curses.COLOR_YELLOW, curses.COLOR_GREEN, curses.COLOR_RED), 1):
+        # One colour per state label (see load()); idle and rows without a state keep the default.
+        states = (("needs you", curses.COLOR_YELLOW), ("working", curses.COLOR_GREEN),
+                  ("failed", curses.COLOR_RED), ("done", curses.COLOR_CYAN),
+                  ("stopped", curses.COLOR_MAGENTA))
+        colors = {}
+        for i, (name, c) in enumerate(states, 1):
             curses.init_pair(i, c, -1)
-        colors = {"needs you": 1, "working": 2, "failed": 3}
+            colors[name] = i
+        # History text and the status/help bars: grey where the terminal has it, else faint
+        # text and reversed bars.
+        if curses.COLORS >= 16:
+            curses.init_pair(len(states) + 1, 8, -1)
+            curses.init_pair(len(states) + 2, -1, 8)
+            past, bar = curses.color_pair(len(states) + 1), curses.color_pair(len(states) + 2)
+        else:
+            past, bar = curses.A_DIM, curses.A_REVERSE
         scr.timeout(400)
         scr.keypad(True)
         while True:
@@ -704,30 +718,46 @@ class App:
             top = max(0, min(self.pos - body // 2, len(rows) - body))
             scr.erase()
 
-            def put(y, text, attr=0):
+            def put(y, text, attr=0, x=0):
                 try:
-                    scr.addnstr(y, 0, text, max(0, w - 1), attr)
-                except curses.error:
+                    scr.addnstr(y, x, text, max(0, w - x), attr)
+                except curses.error:  # also raised after writing the bottom-right cell; harmless
                     pass
             live = sum(r["live"] for r in self.rows)
-            put(0, "ccview  [%s]  %d open, %d running, %d past%s" % (
+            put(0, ("ccview  [%s]  %d open, %d running, %d past%s" % (
                 VIEWS[self.view], sum(r["open"] for r in self.rows), live, len(self.rows) - live,
                 "  search: " + self.query + ("_" if self.typing else "")
-                if self.query or self.typing else ""), curses.A_BOLD)
+                if self.query or self.typing else "")).ljust(w), bar | curses.A_BOLD)
             lines = table(rows, self.grouped)
             for y, r in enumerate(rows[top:top + body]):
-                attr = curses.color_pair(colors.get(r["state"], 0))
-                if r["open"]:
-                    attr |= curses.A_BOLD
-                elif not r["live"] and r["ts"] is not None:  # no ts: "+ ..." or expanded folder
-                    attr |= curses.A_DIM
+                # Row colour: a special state colours the whole row in intense (bold) text; a
+                # window makes it bold too. History is grey all over, unless selected.
+                special = r["state"] in colors
+                base = curses.color_pair(colors[r["state"]]) if special else 0
+                if special or r["open"]:
+                    base |= curses.A_BOLD
                 if top + y == self.pos:
-                    attr = curses.A_REVERSE
-                put(y + 1, lines[top + y], attr)
+                    base |= curses.A_REVERSE
+                elif not r["live"] and r["ts"] is not None:  # no ts: "+ ..." or expanded folder
+                    base = past
+                # Details (mark, state, age) are a faint version of the row colour; titles italic.
+                detail = base & ~curses.A_BOLD | curses.A_DIM
+                pieces = lines[top + y]
+                # Paint the span from the first to the last text with the base attribute (so the
+                # highlight leaves the padding outside it bare), then each column's text over it.
+                line = "".join(pieces)
+                x = len(line) - len(line.lstrip())
+                put(y + 1, line[x:].rstrip(), base, x)
+                x = 0
+                for p, a in zip(pieces, (base, detail, detail, detail, base | curses.A_ITALIC)):
+                    core = p.strip()
+                    if core:
+                        put(y + 1, core, a, x + len(p) - len(p.lstrip()))
+                    x += len(p)
             if not rows:
                 put(1, "Nothing matches." if self.loaded else "Loading...")
             put(h - 2, self.msg or self.err or "")
-            put(h - 1, "Enter open/switch  \u2190\u2192 fold  / search  Tab view  g tree  r refresh  q quit", curses.A_DIM)
+            put(h - 1, "Enter open/switch  \u2190\u2192 fold  / search  Tab view  g tree  r refresh  q quit".ljust(w), bar)
             scr.refresh()
 
             try:
@@ -744,7 +774,7 @@ class App:
                 r = rows[self.pos]
                 if k == curses.KEY_RIGHT:
                     if r.get("type") == "dir":
-                        self.expanded.add(r["cwd"])
+                        self.unfold(r["cwd"])
                 else:  # collapse the folder this item belongs to and land on it
                     self.expanded.discard(r["cwd"])
                     self.key = "dir:" + r["cwd"]
@@ -770,10 +800,18 @@ class App:
             elif k == "q":
                 return
 
+    def unfold(self, cwd):
+        """Expand a folder and land on its "+ ..." item (the next likely action)."""
+        self.expanded.add(cwd)
+        self.key = "new:" + cwd
+
     def open(self, r):
         t = r.get("type")
         if t == "dir":
-            self.expanded ^= {r["cwd"]}
+            if r["cwd"] in self.expanded:
+                self.expanded.discard(r["cwd"])
+            else:
+                self.unfold(r["cwd"])
             return
         if t == "new":
             self.new(r["cwd"])
@@ -823,7 +861,7 @@ def main():
         sys.exit("ccview: `claude` is not on your PATH")
     if len(sys.argv) > 1:
         rows, err = load()
-        for line in table(select(rows, "all", "")):
+        for line in map("".join, table(select(rows, "all", ""))):
             print(line)
         if err:
             sys.exit("ccview: " + err)
